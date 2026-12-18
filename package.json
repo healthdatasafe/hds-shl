@@ -14,7 +14,8 @@
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
     "lint:change": "eslint $(git diff --name-only HEAD | grep -E '\\.(ts|tsx)$' | xargs)",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "license": "source-licenser -c .licenser.yml ."
   },
   "repository": {
     "type": "git",
@@ -31,6 +32,7 @@
     "eslint": "^10.16.0",
     "mocha": "^12.0.3",
     "neostandard": "^0.14.1",
+    "source-licenser": "^2.0.6",
     "typescript": "^5.9.3"
   },
   "overrides": {
