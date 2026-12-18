@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-18
+
 ### Added
 
 - Telemetry code `SHL_PASSCODE_WRONG`, counted on every wrong passcode guess (the one that reaches 0 included, beside
