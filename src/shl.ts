@@ -28,8 +28,12 @@ export const ROUTES = ['POST /links', 'POST /links/passcode', 'POST /links/api-t
   'UNROUTED'] as const;
 export type Route = typeof ROUTES[number];
 
+/**
+ * `SHL_PASSCODE_WRONG` counts every wrong passcode guess (brute force), `SHL_RATE_LIMITED` every 429 (scraping); both
+ * are aggregate counters an alert can watch, unlike the rare `SHL_PASSCODE_LOCKOUT`.
+ */
 export const ERROR_CODES = ['SHL_CORE_UNREACHABLE', 'SHL_KEYS_INVALID', 'SHL_EXCHANGE_REFUSED', 'SHL_PASSCODE_LOCKOUT',
-  'SHL_CANARY_FAILED', 'RATE_LIMITED', 'BAD_REQUEST', 'UNAUTHORIZED'] as const;
+  'SHL_PASSCODE_WRONG', 'SHL_RATE_LIMITED', 'SHL_CANARY_FAILED', 'BAD_REQUEST', 'UNAUTHORIZED'] as const;
 export type ErrorCode = typeof ERROR_CODES[number];
 
 /** The one body of every refused link. */
@@ -137,7 +141,7 @@ function notFound (route: Route): ShlResponse {
 }
 
 function tooMany (route: Route, wait: number): ShlResponse {
-  return respond(429, { error: 'too-many-requests' }, route, ['RATE_LIMITED'], { 'retry-after': String(wait) });
+  return respond(429, { error: 'too-many-requests' }, route, ['SHL_RATE_LIMITED'], { 'retry-after': String(wait) });
 }
 
 function unavailable (route: Route, code: ErrorCode): ShlResponse {
@@ -296,7 +300,7 @@ export function createShl (config: ShlConfig): ShlApp {
           const w = await writeContent(link, record, { attempts: { ...(record.content.attempts as Record<string, unknown>), left } });
           if (w === 'gone') return { kind: 'response', response: notFound(route) };
           if (w === 'unreachable') { signal('SHL_CORE_UNREACHABLE', route); return { kind: 'response', response: unavailable(route, 'SHL_CORE_UNREACHABLE') }; }
-          const errors: ErrorCode[] = ['UNAUTHORIZED'];
+          const errors: ErrorCode[] = ['UNAUTHORIZED', 'SHL_PASSCODE_WRONG'];
           if (left === 0) { signal('SHL_PASSCODE_LOCKOUT', route); errors.push('SHL_PASSCODE_LOCKOUT'); }
           return { kind: 'response', response: respond(401, { remainingAttempts: left }, route, errors) };
         }
