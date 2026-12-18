@@ -42,7 +42,7 @@ Files served: the record's attachment `ips.jwe` as `application/fhir+json` and, 
 |---|---|---|
 | `PUBLIC_ORIGIN` | yes | The public origin the links use, e.g. `https://demo.datasafe.dev`. File locations are `PUBLIC_ORIGIN` + `BASE_PATH` + `/<username>/<id>/f/<name>?...` |
 | `API_ENDPOINT_TEMPLATE` | yes | The account API endpoint with `{username}`, ending with `/`: `https://demo.datasafe.dev/{username}/` or `https://{username}.api.example.com/`. The username is checked against the core's username pattern before it is substituted |
-| `CORE_URL` | yes | The core's base URL; `/health` reads `<CORE_URL>/service/info` |
+| `CORE_URL` | yes | Where the core's `/service/info` answers; `/health` reads `<CORE_URL>/service/info`. On a dnsLess core (username in the path) that is `<host>/reg`, e.g. `https://demo.datasafe.dev/reg`; on a DNS core, the region host |
 | `SHL_KEYS` | yes, see note | JSON `{"<kid>": "<32 random bytes, base64url>", ...}`. **Secret state**: replacing or losing it kills every live link. Rotate by adding a kid, making it current, and removing the old kid once its links have expired |
 | `SHL_CURRENT_KID` | with several kids | The kid that mints new links, passcodes and locations; reading tries every kid |
 | `BASE_PATH` | no | Path the core forwards, default `/adapter/shl` |
@@ -96,7 +96,8 @@ link routes answer 503, so monitoring sees it. Every other misconfiguration stop
   body above 16 KB is answered 413 at once and the connection dropped; requests time out after 15 s (headers 10 s).
 - **Logs and telemetry** carry route patterns and codes only (`SHL_CORE_UNREACHABLE`, `SHL_KEYS_INVALID`,
   `SHL_EXCHANGE_REFUSED`, `SHL_PASSCODE_LOCKOUT`, `SHL_CANARY_FAILED`): never a username, id, recipient, passcode or
-  token. An unexpected failure logs a fixed `INTERNAL on <method>`. Outgoing calls never follow a redirect and time out
+  token. Telemetry also counts `SHL_PASSCODE_WRONG` (every wrong passcode guess) and `SHL_RATE_LIMITED` (every 429),
+  the counters to alert on for brute force and scraping. An unexpected failure logs a fixed `INTERNAL on <method>`. Outgoing calls never follow a redirect and time out
   after 5 s.
 
 ## Development
@@ -114,7 +115,7 @@ Run locally:
 
 ```sh
 SHL_LOCK_DIR=/tmp/hds-shl PUBLIC_ORIGIN=http://localhost:4451 \
-API_ENDPOINT_TEMPLATE='https://demo.datasafe.dev/{username}/' CORE_URL=https://demo.datasafe.dev \
+API_ENDPOINT_TEMPLATE='https://demo.datasafe.dev/{username}/' CORE_URL=https://demo.datasafe.dev/reg \
 SHL_KEYS="{\"k1\":\"$(node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))")\"}" \
 npm start
 ```

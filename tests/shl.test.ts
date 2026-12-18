@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { locationSignature } from '../src/keys.ts';
 import { createWindowLimiter, ipKey } from '../src/limit.ts';
-import { MAX_FILE_BYTES, NOT_FOUND_BODY } from '../src/shl.ts';
+import { ERROR_CODES, MAX_FILE_BYTES, NOT_FOUND_BODY } from '../src/shl.ts';
 import { BASE, cuid, getRaw, harness, JWE, KEY_A, KEY_B, makeLink, postJson } from './helpers.ts';
 import type { Harness, MadeLink } from './helpers.ts';
 
@@ -405,6 +405,55 @@ describe('[SHL] hds-shl routes', function () {
       assert.equal(l.take('a'), 0, 'a was dropped, so it starts afresh');
       t = 1000;
       assert.equal(l.take('e'), 0, 'new window');
+    });
+  });
+
+  describe('[SCOD] telemetry codes', () => {
+    const manifestCall = (l: MadeLink, body: unknown): Parameters<typeof h.app.handle>[0] =>
+      ({ method: 'POST', path: `/${l.username}/${l.id}`, query: new URLSearchParams(), body: JSON.stringify(body), ip: '198.51.100.7' });
+
+    it('[SCOD-1] SHL_PASSCODE_WRONG on every wrong guess, the one reaching 0 too (beside SHL_PASSCODE_LOCKOUT); none for a missing or right passcode', async () => {
+      const link = await makeLink(h.core, h.ring, { passcode: 'open sesame', left: 2 });
+      const missing = await h.app.handle(manifestCall(link, { recipient: 'r' }));
+      assert.equal(missing.status, 401);
+      assert.ok(!missing.errors.includes('SHL_PASSCODE_WRONG'));
+      const first = await h.app.handle(manifestCall(link, { recipient: 'r', passcode: 'nope-nope' }));
+      assert.equal(first.status, 401);
+      assert.deepEqual(first.errors, ['UNAUTHORIZED', 'SHL_PASSCODE_WRONG']);
+      const right = await h.app.handle(manifestCall(link, { recipient: 'r', passcode: 'open sesame' }));
+      assert.equal(right.status, 200);
+      assert.deepEqual(right.errors, []);
+      const last = await h.app.handle(manifestCall(link, { recipient: 'r', passcode: 'nope-again' }));
+      assert.equal(last.status, 401);
+      assert.deepEqual(last.errors, ['UNAUTHORIZED', 'SHL_PASSCODE_WRONG', 'SHL_PASSCODE_LOCKOUT']);
+      assert.ok(!h.logs.some((l) => l.startsWith('SHL_PASSCODE_WRONG')), 'a counter, not a log line per guess');
+    });
+
+    it('[SCOD-2] SHL_RATE_LIMITED on every 429 (client address, link, account), route pattern only', async () => {
+      await h.stop();
+      h = await harness({ limits: { ipPerWindow: 1, linkPerWindow: 1, accountPerWindow: 1 } });
+      const link = await makeLink(h.core, h.ring);
+      assert.equal((await h.app.handle(manifestCall(link, { recipient: 'r' }))).status, 200);
+      const byIp = await h.app.handle(manifestCall(link, { recipient: 'r' }));
+      assert.equal(byIp.status, 429);
+      assert.deepEqual(byIp.errors, ['SHL_RATE_LIMITED']);
+      assert.equal(byIp.route, 'POST /:username/:id');
+      const byLink = await h.app.handle({ ...manifestCall(link, { recipient: 'r' }), ip: '198.51.100.8' });
+      assert.equal(byLink.status, 429);
+      assert.deepEqual(byLink.errors, ['SHL_RATE_LIMITED']);
+      const authorization = h.core.account('alice').personal;
+      const links = { method: 'POST', path: '/links', query: new URLSearchParams(), body: JSON.stringify({ username: 'alice' }), authorization };
+      assert.equal((await h.app.handle({ ...links, ip: '198.51.100.9' })).status, 200);
+      const byAccount = await h.app.handle({ ...links, ip: '198.51.100.10' });
+      assert.equal(byAccount.status, 429);
+      assert.deepEqual(byAccount.errors, ['SHL_RATE_LIMITED']);
+      assert.equal(byAccount.route, 'POST /links');
+    });
+
+    it('[SCOD-3] the allow-list carries both codes and no longer the bare RATE_LIMITED', () => {
+      assert.ok(ERROR_CODES.includes('SHL_PASSCODE_WRONG'));
+      assert.ok(ERROR_CODES.includes('SHL_RATE_LIMITED'));
+      assert.ok(!(ERROR_CODES as readonly string[]).includes('RATE_LIMITED'));
     });
   });
 

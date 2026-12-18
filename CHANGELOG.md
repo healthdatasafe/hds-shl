@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Added
+
+- Telemetry code `SHL_PASSCODE_WRONG`, counted on every wrong passcode guess (the one that reaches 0 included, beside
+  `SHL_PASSCODE_LOCKOUT`), and `SHL_RATE_LIMITED`, counted on every 429: the counters an alert watches for brute
+  force and scraping.
+
+### Changed
+
+- The 429 code is `SHL_RATE_LIMITED` (was `RATE_LIMITED`).
+- README: `CORE_URL` is where `/service/info` answers (`<host>/reg` on a dnsLess core, the region host on a DNS core).
+
 ## [0.1.0] - 2026-12-18
 
 First release: a SMART Health Links sidecar for a Pryv core.
