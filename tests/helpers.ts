@@ -154,6 +154,9 @@ export interface LinkOptions {
   trashed?: boolean;
   /** Mint under this kid (default the ring's current). */
   kid?: string;
+  /** The record's `accessId`: the access's id by default; null leaves it out. */
+  recordAccessId?: string | null;
+  noStreamIds?: boolean;
 }
 
 export interface MadeLink { username: string, id: string, eventId: string, token: string }
@@ -170,7 +173,8 @@ export async function makeLink (core: FakeCore, ring: KeyRing, opts: LinkOptions
   const accessId = cuid();
   const exp = opts.exp ?? Math.floor(Date.now() / 1000) + 7 * 86400;
   account.accesses.push({ id: accessId, type: 'shared', token, expires: opts.accessExpires === undefined ? exp : opts.accessExpires, clientData: { shl: { record: eventId } } });
-  const content: Record<string, unknown> = { label: 'Summary', exp, scopeKeys: ['allergy'], demographics: true, accessId };
+  const content: Record<string, unknown> = { label: 'Summary', exp, scopeKeys: ['allergy'], demographics: true };
+  if (opts.recordAccessId !== null) content.accessId = opts.recordAccessId ?? accessId;
   if (opts.passcode != null) {
     const salt = randomBytes(16);
     content.passcode = { kid: ring.current, salt: salt.toString('base64url'), iter: PASSCODE_ITER, verifier: await passcodeVerifier(ring.get(ring.current)!, opts.passcode, salt, PASSCODE_ITER) };
@@ -183,7 +187,9 @@ export async function makeLink (core: FakeCore, ring: KeyRing, opts: LinkOptions
     attachments.push({ id: fileId, fileName, type: 'application/jose', size: Buffer.isBuffer(f) ? f.length : f.size });
     account.files.set(fileId, bytes);
   }
-  account.events.set(eventId, { id: eventId, type: opts.type ?? RECORD_TYPE, streamIds: [RECORD_STREAM], ...(opts.trashed === true ? { trashed: true } : {}), content, attachments });
+  const event: FakeEvent = { id: eventId, type: opts.type ?? RECORD_TYPE, streamIds: [RECORD_STREAM], ...(opts.trashed === true ? { trashed: true } : {}), content, attachments };
+  if (opts.noStreamIds === true) delete (event as Partial<FakeEvent>).streamIds;
+  account.events.set(eventId, event);
   return { username, id, eventId, token };
 }
 
@@ -197,7 +203,7 @@ export interface Harness {
   stop: () => Promise<void>;
 }
 
-export async function harness (opts: { keys?: string | null, currentKid?: string, limits?: Partial<Limits>, apiAccess?: boolean, canaryLink?: (core: FakeCore, ring: KeyRing) => Promise<string | null>, trust?: boolean } = {}): Promise<Harness> {
+export async function harness (opts: { keys?: string | null, currentKid?: string, limits?: Partial<Limits>, apiAccess?: boolean, canaryLink?: (core: FakeCore, ring: KeyRing) => Promise<string | null>, trust?: boolean, checkTtlMs?: number } = {}): Promise<Harness> {
   const core = new FakeCore();
   await core.start();
   const ring = parseKeys(opts.keys === undefined ? SHL_KEYS : (opts.keys ?? SHL_KEYS), opts.currentKid);
@@ -216,10 +222,10 @@ export async function harness (opts: { keys?: string | null, currentKid?: string
     canaryLink,
     now: () => clock.t,
     log: (m) => logs.push(m),
-    checkTtlMs: 0,
+    checkTtlMs: opts.checkTtlMs ?? 0,
     ...(opts.limits != null ? { limits: opts.limits } : {})
   });
-  server.on('request', createListener(app, { basePath: BASE, trustAdapterHeaders: opts.trust ?? false }));
+  server.on('request', createListener(app, { basePath: BASE, trustAdapterHeaders: opts.trust ?? false, log: (m) => logs.push(m) }));
   return { core, app, ring, url, clock, logs, stop: async () => { await close(server); await core.stop(); } };
 }
 

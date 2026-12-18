@@ -62,6 +62,29 @@ describe('[SLCK] locks', function () {
     lock.release();
   });
 
+  it('[SLCK-5] the heartbeat re-reads the nonce: a file taken by another instance (same host and PID) or removed stops this one', async () => {
+    const dir = tmp();
+    const file = path.join(dir, LOCK_FILE);
+    let lost = 0;
+    const lock = await acquireInstanceLock(dir, { heartbeatMs: 20, onLost: () => { lost++; } });
+    const mine = JSON.parse(fs.readFileSync(file, 'utf8')) as { nonce: string };
+    assert.match(mine.nonce, /^[0-9a-f]{32}$/);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(lost, 0);
+    const foreign = JSON.stringify({ pid: process.pid, host: os.hostname(), nonce: 'f'.repeat(32) });
+    fs.writeFileSync(file, foreign);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(lost, 1);
+    lock.release();
+    assert.equal(fs.readFileSync(file, 'utf8'), foreign, 'release never removes another instance\'s file');
+    fs.unlinkSync(file);
+    const second = await acquireInstanceLock(dir, { heartbeatMs: 20, onLost: () => { lost++; } });
+    fs.unlinkSync(file);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(lost, 2);
+    second.release();
+  });
+
   it('[SLCK-4] the per-link lock runs calls of one key in order and forgets idle keys', async () => {
     const lock = createKeyedLock();
     const order: string[] = [];

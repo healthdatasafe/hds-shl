@@ -2,7 +2,7 @@
  * node:http server around the hds-shl handler. Everything is served below `BASE_PATH` (default `/adapter/shl`, the
  * path the core forwards to its sidecar, unchanged); `/status`, `/health` and `/health/canary` also answer at the host
  * root (the deploy healthcheck). CORS is `*`: callers present a bearer token or a capability URL, never a cookie.
- * Every answer carries `Cache-Control: no-store`.
+ * Every answer carries `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
  *
  * The environment is documented in README.md. A missing or malformed `SHL_KEYS` does not stop the process: it logs
  * `SHL_KEYS_INVALID`, `/health` answers 503 and the link routes 503, so the synthetic sees it. Every other
@@ -30,15 +30,18 @@ const PREFLIGHT = { 'access-control-allow-methods': 'GET, POST, OPTIONS', 'acces
 export const MAX_BODY = 16_384;
 const ROOT_PATHS = new Set(['/status', '/health', '/health/canary']);
 
-export function createListener (app: ShlApp, opts: { basePath: string, obs?: ShlObservability | null, trustAdapterHeaders?: boolean }): (req: IncomingMessage, res: ServerResponse) => void {
+const KNOWN_METHODS = new Set(['GET', 'POST', 'OPTIONS', 'PUT', 'DELETE', 'HEAD', 'PATCH']);
+
+export function createListener (app: ShlApp, opts: { basePath: string, obs?: ShlObservability | null, trustAdapterHeaders?: boolean, log?: (msg: string) => void }): (req: IncomingMessage, res: ServerResponse) => void {
   const base = opts.basePath.replace(/\/+$/, '');
   const obs = opts.obs ?? null;
   const trust = opts.trustAdapterHeaders === true;
+  const log = opts.log ?? ((msg: string) => { console.log(`[hds-shl] ${msg}`); });
   return (req, res) => {
     const start = performance.now();
     const done = (r: ShlResponse): void => {
       try {
-        const headers = { ...CORS, ...(r.route === 'OPTIONS' ? PREFLIGHT : {}), ...r.headers, 'cache-control': 'no-store' };
+        const headers = { ...CORS, ...(r.route === 'OPTIONS' ? PREFLIGHT : {}), ...r.headers, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' };
         res.writeHead(r.status, headers);
         res.end(r.raw ?? (r.body === undefined ? undefined : JSON.stringify(r.body)));
       } catch {
@@ -74,7 +77,11 @@ export function createListener (app: ShlApp, opts: { basePath: string, obs?: Shl
         ip: clientIp(req, trust),
         ...(authorization != null ? { authorization } : {}),
         ...(body != null ? { body } : {})
-      }).then(done, () => { res.destroy(); });
+      }).then(done, () => {
+        // A fixed line: no message, no path (either could carry a link id or a token).
+        log(`INTERNAL on ${KNOWN_METHODS.has(req.method ?? '') ? req.method! : 'OTHER'}`);
+        res.destroy();
+      });
     };
     if (req.method !== 'POST') {
       req.resume();
@@ -83,13 +90,20 @@ export function createListener (app: ShlApp, opts: { basePath: string, obs?: Shl
     }
     const chunks: Buffer[] = [];
     let size = 0;
-    req.on('data', (c: Buffer) => { size += c.length; if (size <= MAX_BODY) chunks.push(c); });
+    let refused = false;
+    req.on('data', (c: Buffer) => {
+      if (refused) return;
+      size += c.length;
+      if (size <= MAX_BODY) { chunks.push(c); return; }
+      // Answer and drop the connection as soon as the body is too large: nothing more is read.
+      refused = true;
+      chunks.length = 0;
+      res.once('finish', () => { req.destroy(); });
+      done({ status: 413, headers: { 'content-type': 'application/json', connection: 'close' }, body: { error: 'body-too-large' }, route: 'UNROUTED', errors: ['BAD_REQUEST'] });
+    });
     req.on('error', () => { res.destroy(); });
     req.on('end', () => {
-      if (size > MAX_BODY) {
-        done({ status: 413, headers: { 'content-type': 'application/json' }, body: { error: 'body-too-large' }, route: 'UNROUTED', errors: ['BAD_REQUEST'] });
-        return;
-      }
+      if (refused) return;
       call(Buffer.concat(chunks).toString('utf8'));
     });
   };
@@ -155,7 +169,9 @@ async function main (): Promise<void> {
   fs.mkdirSync(cfg.lockDir, { recursive: true });
   const lock = await acquireInstanceLock(cfg.lockDir);
   const app = createShl({ ...cfg.shl, core: createCoreClient(), log });
-  const server = http.createServer(createListener(app, { basePath: cfg.basePath, obs: observabilityFromEnv(env, log), trustAdapterHeaders: cfg.trustAdapterHeaders }));
+  const server = http.createServer(createListener(app, { basePath: cfg.basePath, obs: observabilityFromEnv(env, log), trustAdapterHeaders: cfg.trustAdapterHeaders, log }));
+  server.requestTimeout = 15_000;
+  server.headersTimeout = 10_000;
   const stop = (): void => {
     server.close();
     lock.release();

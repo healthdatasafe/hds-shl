@@ -10,7 +10,10 @@
  * - written on this host (same hostname, as inside one container): stale when its PID is ours or no longer alive;
  * - written on another host (another container on the same volume): stale when its heartbeat (the file's mtime,
  *   touched every `heartbeatMs`) is older than `staleMs`; a fresh one is waited for up to `waitMs`, then refused.
+ * The file carries a random nonce; each heartbeat re-reads it, and a process that finds the file gone or another
+ * instance's stops at once (`onLost`), so two processes never both believe they hold it.
  */
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -60,6 +63,8 @@ export interface InstanceLockOptions {
   isAlive?: (pid: number) => boolean;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
+  /** Called when a heartbeat finds the lock file gone or another instance's: by default logs and exits(1). */
+  onLost?: () => void;
 }
 
 export function pidAlive (pid: number): boolean {
@@ -71,12 +76,12 @@ export function pidAlive (pid: number): boolean {
   }
 }
 
-interface Holder { pid: number, host: string }
+interface Holder { pid: number, host: string, nonce: string }
 
 function readHolder (file: string): Holder | null {
   try {
     const v = JSON.parse(fs.readFileSync(file, 'utf8')) as Partial<Holder>;
-    return typeof v.pid === 'number' && typeof v.host === 'string' ? { pid: v.pid, host: v.host } : null;
+    return typeof v.pid === 'number' && typeof v.host === 'string' ? { pid: v.pid, host: v.host, nonce: typeof v.nonce === 'string' ? v.nonce : '' } : null;
   } catch {
     return null;
   }
@@ -93,11 +98,18 @@ export async function acquireInstanceLock (dir: string, opts: InstanceLockOption
   const now = opts.now ?? Date.now;
   const file = path.join(dir, LOCK_FILE);
   const deadline = now() + waitMs;
+  // Tells this instance's lock from any other, even one with the same hostname and PID (two containers given the
+  // same fixed hostname would otherwise both read the file as their own).
+  const nonce = randomBytes(16).toString('hex');
+  const onLost = opts.onLost ?? (() => {
+    console.error('[hds-shl] instance lock lost (lock file removed or taken by another instance): exiting');
+    process.exit(1);
+  });
 
   for (;;) {
     try {
       const fd = fs.openSync(file, 'wx', 0o600);
-      fs.writeSync(fd, JSON.stringify({ pid, host, startedAt: new Date(now()).toISOString() }));
+      fs.writeSync(fd, JSON.stringify({ pid, host, nonce, startedAt: new Date(now()).toISOString() }));
       fs.closeSync(fd);
       break;
     } catch (e) {
@@ -129,22 +141,28 @@ export async function acquireInstanceLock (dir: string, opts: InstanceLockOption
     }
   }
 
+  let released = false;
   const beat = setInterval(() => {
+    if (released) return;
+    if (readHolder(file)?.nonce !== nonce) {
+      released = true;
+      clearInterval(beat);
+      onLost();
+      return;
+    }
     try {
       const t = new Date();
       fs.utimesSync(file, t, t);
-    } catch { /* the next start decides */ }
+    } catch { /* the next beat or the next start decides */ }
   }, heartbeatMs);
   beat.unref();
-  let released = false;
   return {
     file,
     release: () => {
       if (released) return;
       released = true;
       clearInterval(beat);
-      const holder = readHolder(file);
-      if (holder != null && holder.pid === pid && holder.host === host) {
+      if (readHolder(file)?.nonce === nonce) {
         try { fs.unlinkSync(file); } catch { /* already gone */ }
       }
     }

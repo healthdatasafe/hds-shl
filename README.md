@@ -33,8 +33,8 @@ root.
 | `GET /manifest.json` | clients | adapter manifest, `type: "shl"` |
 | `GET /status` | deploy check | `{status, name, version}` |
 
-Files served: the record's attachment `ips.jwe` as `application/fhir+json` and `api.jwe` as
-`application/smart-api-access`, nothing else, never above 2 MB.
+Files served: the record's attachment `ips.jwe` as `application/fhir+json` and, only with `SHL_API_ACCESS=true`,
+`api.jwe` as `application/smart-api-access`; nothing else, never above 2 MB, and only bytes that are a compact JWE.
 
 ## Environment
 
@@ -50,7 +50,7 @@ Files served: the record's attachment `ips.jwe` as `application/fhir+json` and `
 | `TRUST_ADAPTER_HEADERS` | no | `true` behind a core that sets `X-Forwarded-For` on adapter routes: the rate limits then key on that client address; otherwise on the TCP peer |
 | `SHL_LOCK_DIR` | no | Directory of the single-instance lock file, default `/var/lib/hds-shl` |
 | `SHL_CANARY_LINK` | no | `<username>/<id>` of a passcode-less link on a test account, resolved by `GET /health/canary` |
-| `SHL_API_ACCESS` | no | `true` turns `POST /links/api-token` on (a stub in 0.1.0) |
+| `SHL_API_ACCESS` | no | `true` turns `POST /links/api-token` on (a stub in 0.1.0) and serves `api.jwe` |
 | `HDS_ENV` | no | `dev`, `prod`: names the telemetry service `hds-<env>-shl` unless `HDS_OTEL_SERVICE_NAME` is set |
 | `HDS_OTEL_ENDPOINT`, `HDS_OTEL_SERVICE_NAME` | no | Aggregate OTLP metrics through `hds-observability-js`; off when unset |
 
@@ -66,8 +66,11 @@ link routes answer 503, so monitoring sees it. Every other misconfiguration stop
   username|id)`), the location key (signs file locations) and the passcode key (the pepper of the verifier). Every
   comparison of a secret value is constant-time.
 - **One answer for every refused link.** Unknown account, account on another core, unknown or revoked link, expired,
-  locked, bad or expired location: the same 404 body, never cached, never logged with its reason. A core that cannot
-  be reached is a 503.
+  locked, bad or expired location: the same 404 body, never cached, never logged with its reason. An account host
+  that does not exist (DNS `ENOTFOUND`) is such a refusal; a core that cannot be reached (timeout, temporary DNS
+  failure, connection error, 5xx) is a 503.
+- **The record must match its access**: type `health-link/shl-v1`, on the `health-links` stream, and its `accessId`
+  equal to the id of the access that points at it.
 - **Passcode.** At least 6 characters. The verifier is `HMAC(K_pass, PBKDF2-SHA256(passcode, salt, 100000))` with a
   salt chosen by hds-shl, so whoever reads a record cannot test guesses offline. A link has a lifetime budget of wrong
   passcodes (10 by default, set by the record's `attempts`): a wrong passcode is written as a decrement **before** the
@@ -75,18 +78,26 @@ link routes answer 503, so monitoring sees it. Every other misconfiguration stop
   A request without a passcode spends nothing.
 - **Locations** live 600 s and are signed over username, id, file name, kid and expiry; each use re-checks the link.
 - **What hds-shl writes** to the record: the attempts left and the last opening (count, time, the recipient name the
-  viewer sent, control characters removed, 80 characters at most), at most once a minute. It always writes back the
-  whole content it read.
+  viewer sent, control and format characters removed, 80 characters at most; a name empty after cleaning is a 400).
+  The opening is written on every successful open of a passcode link, before the manifest is answered (no write, no
+  manifest); for a link without passcode, at most once a minute, best effort. It always writes back the whole content
+  it read.
 - **Expiry**: the earlier of the record's `exp` and the access's `expires` wins.
 - **Rate limits** (per 10 minutes): 120 manifest, file and `/links*` calls per client address; 30 per resolved link
   (an unknown id is never a key); 20 `/links` and 20 `/links/passcode` calls per account. Tables hold 10,000 keys at
-  most. Beyond: 429 with `Retry-After`.
+  most. An IPv6 client is keyed by its /64 prefix. The per-link count of the file route starts once the record passed
+  every check. Beyond: 429 with `Retry-After`.
 - **One process.** The passcode lock is in memory, so hds-shl refuses to start while another live instance holds the
-  lock file in `SHL_LOCK_DIR`. Run one container per core, with a host directory mounted at `SHL_LOCK_DIR` and the
-  platform's zero-downtime deploy checks off (the old container stops before the new one starts).
+  lock file in `SHL_LOCK_DIR`. The file carries a random nonce, re-read by a heartbeat every 10 s: a process that finds
+  the file removed or taken by another instance exits. Run one container per core, with a host directory mounted at
+  `SHL_LOCK_DIR`, the platform's zero-downtime deploy checks off (the old container stops before the new one starts),
+  and **never a fixed container hostname** (the same-host check reads the hostname).
+- **HTTP hygiene.** Every answer carries `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`; a request
+  body above 16 KB is answered 413 at once and the connection dropped; requests time out after 15 s (headers 10 s).
 - **Logs and telemetry** carry route patterns and codes only (`SHL_CORE_UNREACHABLE`, `SHL_KEYS_INVALID`,
   `SHL_EXCHANGE_REFUSED`, `SHL_PASSCODE_LOCKOUT`, `SHL_CANARY_FAILED`): never a username, id, recipient, passcode or
-  token. Outgoing calls never follow a redirect and time out after 5 s.
+  token. An unexpected failure logs a fixed `INTERNAL on <method>`. Outgoing calls never follow a redirect and time out
+  after 5 s.
 
 ## Development
 

@@ -161,6 +161,9 @@ export function sanitizeRecipient (recipient: string): string {
 
 const isObject = (v: unknown): v is Record<string, unknown> => v != null && typeof v === 'object' && !Array.isArray(v);
 
+/** A compact JWE: five base64url parts (the encrypted key part empty with `dir`). Anything else is never served. */
+export const COMPACT_JWE_RE = /^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]*){4}$/;
+
 export function createShl (config: ShlConfig): ShlApp {
   const now = config.now ?? Date.now;
   const nowS = (): number => Math.floor(now() / 1000);
@@ -177,6 +180,13 @@ export function createShl (config: ShlConfig): ShlApp {
   const checkTtlMs = config.checkTtlMs ?? 30_000;
 
   const signal = (code: ErrorCode, route: Route): void => { log(`${code} on ${route}`); };
+
+  /** The SHL contentType of a file name that may be served; `api.jwe` only with `SHL_API_ACCESS`. */
+  const served = (fileName: string): string | undefined => {
+    if (!Object.hasOwn(SERVED_FILES, fileName)) return undefined;
+    if (fileName === 'api.jwe' && config.apiAccess !== true) return undefined;
+    return SERVED_FILES[fileName];
+  };
 
   // --- link resolution ------------------------------------------------------------------------------------------
 
@@ -208,14 +218,15 @@ export function createShl (config: ShlConfig): ShlApp {
     if (r.kind !== 'ok') return { kind: r.kind === 'refused' ? 'gone' : 'unreachable' };
     const event = r.value;
     if (event.trashed === true || event.type !== RECORD_TYPE) return { kind: 'gone' };
-    if (Array.isArray(event.streamIds) && !event.streamIds.includes(RECORD_STREAM)) return { kind: 'gone' };
+    if (!Array.isArray(event.streamIds) || !event.streamIds.includes(RECORD_STREAM)) return { kind: 'gone' };
     const content = event.content;
     if (!isObject(content)) return { kind: 'gone' };
     const t = nowS();
     // The earlier of the record's `exp` (from the browser) and the access's `expires` (from the core) wins.
     if (typeof content.exp !== 'number' || !Number.isFinite(content.exp) || t >= content.exp) return { kind: 'gone' };
     if (typeof link.access.expires === 'number' && t >= link.access.expires) return { kind: 'gone' };
-    if (typeof content.accessId === 'string' && typeof link.access.id === 'string' && content.accessId !== link.access.id) return { kind: 'gone' };
+    // The record must name the very access that pointed at it.
+    if (typeof content.accessId !== 'string' || content.accessId !== link.access.id) return { kind: 'gone' };
     if (content.passcode == null) return { kind: 'ok', value: { event, content, passcode: null, left: null } };
     if (!isPasscodeRecord(content.passcode)) return { kind: 'gone' };
     const attempts = content.attempts;
@@ -224,13 +235,14 @@ export function createShl (config: ShlConfig): ShlApp {
     return { kind: 'ok', value: { event, content, passcode: content.passcode, left: attempts.left } };
   }
 
-  /** The bytes of a served file of the record, 2 MB at most. */
+  /** The bytes of a served file of the record: 2 MB at most, and a compact JWE, else `gone`. */
   async function readFile (link: Link, record: LinkRecord, fileName: string): Promise<Outcome<Buffer>> {
-    if (SERVED_FILES[fileName] == null) return { kind: 'gone' };
+    if (served(fileName) == null) return { kind: 'gone' };
     const att = (record.event.attachments ?? []).find((a) => a.fileName === fileName);
     if (att == null || (typeof att.size === 'number' && att.size > MAX_FILE_BYTES)) return { kind: 'gone' };
     const r = await config.core.getAttachment(link.api, link.token, record.event.id, att.id, MAX_FILE_BYTES);
     if (r.kind !== 'ok') return { kind: r.kind === 'refused' ? 'gone' : 'unreachable' };
+    if (!COMPACT_JWE_RE.test(r.value.toString('latin1'))) return { kind: 'gone' };
     return { kind: 'ok', value: r.value };
   }
 
@@ -253,7 +265,8 @@ export function createShl (config: ShlConfig): ShlApp {
     const ipWait = ipLimiter.take(req.ip);
     if (ipWait > 0) return tooMany(route, ipWait);
     const body = parseObject(req.body);
-    if (body == null || typeof body.recipient !== 'string' || body.recipient.trim() === '') return respond(400, { error: 'recipient-required' }, route, ['BAD_REQUEST']);
+    const recipient = body != null && typeof body.recipient === 'string' ? sanitizeRecipient(body.recipient) : '';
+    if (body == null || recipient === '') return respond(400, { error: 'recipient-required' }, route, ['BAD_REQUEST']);
     if (body.passcode !== undefined && typeof body.passcode !== 'string') return respond(400, { error: 'invalid-passcode' }, route, ['BAD_REQUEST']);
     const passcode = body.passcode as string | undefined;
     const elm = body.embeddedLengthMax;
@@ -266,7 +279,6 @@ export function createShl (config: ShlConfig): ShlApp {
     const link = resolved.value;
     const linkWait = linkLimiter.take(`${username}|${id}`);
     if (linkWait > 0) return tooMany(route, linkWait);
-    const recipient = sanitizeRecipient(body.recipient);
 
     type Locked = { kind: 'ok', record: LinkRecord } | { kind: 'response', response: ShlResponse };
     const locked: Locked = await lock.run(`${username}|${id}`, async (): Promise<Locked> => {
@@ -289,14 +301,18 @@ export function createShl (config: ShlConfig): ShlApp {
           return { kind: 'response', response: respond(401, { remainingAttempts: left }, route, errors) };
         }
       }
-      // Count and time written at most once a minute.
+      // The opening: on every successful open of a passcode link, written before the answer (the patient sees who
+      // got in, and a failed write means no answer); otherwise count and time at most once a minute, best effort.
       const opened = isObject(record.content.opened) ? record.content.opened : {};
       const lastAt = typeof opened.lastAt === 'number' ? opened.lastAt : null;
       const t = nowS();
-      if (lastAt == null || t - lastAt >= OPENED_MIN_INTERVAL_S) {
+      const withPasscode = record.passcode != null;
+      if (withPasscode || lastAt == null || t - lastAt >= OPENED_MIN_INTERVAL_S) {
         const count = typeof opened.count === 'number' && Number.isInteger(opened.count) && opened.count >= 0 ? opened.count : 0;
         const w = await writeContent(link, record, { opened: { count: count + 1, lastAt: t, lastRecipient: recipient } });
         if (w === 'unreachable') signal('SHL_CORE_UNREACHABLE', route);
+        if (withPasscode && w === 'gone') return { kind: 'response', response: notFound(route) };
+        if (withPasscode && w === 'unreachable') return { kind: 'response', response: unavailable(route, 'SHL_CORE_UNREACHABLE') };
       }
       return { kind: 'ok', record };
     });
@@ -305,9 +321,10 @@ export function createShl (config: ShlConfig): ShlApp {
     const record = locked.record;
     const files: Array<{ contentType: string, location: string, embedded?: string }> = [];
     for (const fileName of Object.keys(SERVED_FILES)) {
+      const contentType = served(fileName);
       const att = (record.event.attachments ?? []).find((a) => a.fileName === fileName);
-      if (att == null || (typeof att.size === 'number' && att.size > MAX_FILE_BYTES)) continue;
-      const entry: { contentType: string, location: string, embedded?: string } = { contentType: SERVED_FILES[fileName]!, location: location(keys.current, link, fileName) };
+      if (contentType == null || att == null || (typeof att.size === 'number' && att.size > MAX_FILE_BYTES)) continue;
+      const entry: { contentType: string, location: string, embedded?: string } = { contentType, location: location(keys.current, link, fileName) };
       if (embeddedLengthMax != null && typeof att.size === 'number' && att.size <= embeddedLengthMax) {
         const bytes = await readFile(link, record, fileName);
         if (bytes.kind === 'ok' && bytes.value.length <= embeddedLengthMax) entry.embedded = bytes.value.toString('utf8');
@@ -326,7 +343,7 @@ export function createShl (config: ShlConfig): ShlApp {
     const xs = req.query.get('x') ?? '';
     const s = req.query.get('s') ?? '';
     const sub = keys.get(kid);
-    if (SERVED_FILES[fileName] == null || !USERNAME_RE.test(username) || !LINK_ID_RE.test(id) || sub == null || !/^\d{1,12}$/.test(xs)) return notFound(route);
+    if (served(fileName) == null || !USERNAME_RE.test(username) || !LINK_ID_RE.test(id) || sub == null || !/^\d{1,12}$/.test(xs)) return notFound(route);
     const x = Number(xs);
     const t = nowS();
     if (x < t || x > t + LOCATION_TTL_S) return notFound(route);
@@ -335,11 +352,12 @@ export function createShl (config: ShlConfig): ShlApp {
     if (resolved.kind === 'unreachable') { signal('SHL_CORE_UNREACHABLE', route); return unavailable(route, 'SHL_CORE_UNREACHABLE'); }
     if (resolved.kind === 'gone') return notFound(route);
     const link = resolved.value;
-    const linkWait = linkLimiter.take(`${username}|${id}`);
-    if (linkWait > 0) return tooMany(route, linkWait);
     const loaded = await loadRecord(link);
     if (loaded.kind === 'unreachable') { signal('SHL_CORE_UNREACHABLE', route); return unavailable(route, 'SHL_CORE_UNREACHABLE'); }
     if (loaded.kind === 'gone') return notFound(route);
+    // Counted only once the record passed every check: a dead link never takes a slot.
+    const linkWait = linkLimiter.take(`${username}|${id}`);
+    if (linkWait > 0) return tooMany(route, linkWait);
     const bytes = await readFile(link, loaded.value, fileName);
     if (bytes.kind === 'unreachable') { signal('SHL_CORE_UNREACHABLE', route); return unavailable(route, 'SHL_CORE_UNREACHABLE'); }
     if (bytes.kind === 'gone') return notFound(route);
@@ -406,7 +424,7 @@ export function createShl (config: ShlConfig): ShlApp {
     return { keys: keys != null, core };
   });
 
-  const canaryCheck = cached(async (): Promise<boolean> => {
+  async function canaryResolves (): Promise<boolean> {
     const parts = (config.canaryLink ?? '').split('/');
     if (keys == null || parts.length !== 2) return false;
     const [username, id] = parts as [string, string];
@@ -416,6 +434,13 @@ export function createShl (config: ShlConfig): ShlApp {
     // A canary with a passcode is a failure: the synthetic must never spend or need one.
     if (loaded.kind !== 'ok' || loaded.value.passcode != null) return false;
     return (await readFile(resolved.value, loaded.value, 'ips.jwe')).kind === 'ok';
+  }
+
+  // Logged here, so once per cache period, not once per call.
+  const canaryCheck = cached(async (): Promise<boolean> => {
+    const ok = await canaryResolves();
+    if (!ok) signal('SHL_CANARY_FAILED', 'GET /health/canary');
+    return ok;
   });
 
   async function healthRoute (): Promise<ShlResponse> {
@@ -431,7 +456,6 @@ export function createShl (config: ShlConfig): ShlApp {
     const route: Route = 'GET /health/canary';
     if (config.canaryLink == null || config.canaryLink === '') return notFound(route);
     if (await canaryCheck()) return respond(200, { canary: 'ok' }, route);
-    signal('SHL_CANARY_FAILED', route);
     return respond(503, { canary: 'fail' }, route, ['SHL_CANARY_FAILED']);
   }
 

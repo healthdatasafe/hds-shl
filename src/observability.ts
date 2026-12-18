@@ -27,7 +27,8 @@ export function observabilityFromEnv (env: NodeJS.ProcessEnv, log: (msg: string)
   }
   const serviceName = env.HDS_OTEL_SERVICE_NAME ?? `hds-${env.HDS_ENV ?? 'dev'}-shl`;
   const url = endpoint.endsWith('/v1/metrics') ? endpoint : endpoint.replace(/\/+$/, '') + '/v1/metrics';
-  log(`observability enabled: service=${sanitize(serviceName)} endpoint=${url}`);
+  // The origin only: an endpoint URL may carry a credential in its path or query.
+  log(`observability enabled: service=${sanitize(serviceName)} endpoint=${URL.canParse(url) ? new URL(url).origin : 'unparsable'}`);
   return createObservability({
     service: { name: sanitize(serviceName), version: sanitize(version), instance: sanitize(os.hostname() || String(process.pid)) },
     methods: ROUTES,

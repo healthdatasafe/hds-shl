@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { locationSignature } from '../src/keys.ts';
-import { createWindowLimiter } from '../src/limit.ts';
+import { createWindowLimiter, ipKey } from '../src/limit.ts';
 import { MAX_FILE_BYTES, NOT_FOUND_BODY } from '../src/shl.ts';
 import { BASE, cuid, getRaw, harness, JWE, KEY_A, KEY_B, makeLink, postJson } from './helpers.ts';
 import type { Harness, MadeLink } from './helpers.ts';
@@ -77,6 +77,7 @@ describe('[SHL] hds-shl routes', function () {
       const r = await postJson(manifestUrl(h, link), { recipient: 'Dr Who' });
       assert.equal(r.status, 200);
       assert.equal(r.headers.get('cache-control'), 'no-store');
+      assert.equal(r.headers.get('x-content-type-options'), 'nosniff');
       assert.equal(r.headers.get('access-control-allow-origin'), '*');
       const m = r.json as { status: string, files: Array<{ contentType: string, location: string, embedded?: string }> };
       assert.equal(m.status, 'finalized');
@@ -87,7 +88,18 @@ describe('[SHL] hds-shl routes', function () {
       assert.equal(f.status, 200);
       assert.equal(f.headers.get('content-type'), 'application/jose');
       assert.equal(f.headers.get('cache-control'), 'no-store');
+      assert.equal(f.headers.get('x-content-type-options'), 'nosniff');
       assert.deepEqual(f.bytes, JWE);
+    });
+
+    it('[SMAN-9] bytes that are not a compact JWE are never served nor embedded', async () => {
+      const html = Buffer.from('<html><script>alert(1)</script></html>');
+      const link = await makeLink(h.core, h.ring, { files: { 'ips.jwe': html } });
+      const m = (await postJson(manifestUrl(h, link), { recipient: 'r', embeddedLengthMax: 10_000 })).json as { files: Array<{ embedded?: string, location: string }> };
+      assert.equal(m.files[0]!.embedded, undefined);
+      const r = await getRaw(m.files[0]!.location);
+      assert.equal(r.status, 404);
+      assert.deepEqual(r.bytes, NOT_FOUND_BODY);
     });
 
     it('[SMAN-2] opened: count, time and the recipient (control characters stripped, 80 chars) written at most once a minute', async () => {
@@ -105,12 +117,21 @@ describe('[SHL] hds-shl routes', function () {
       assert.equal((stored(h, link).opened as { count: number }).count, 2);
     });
 
-    it('[SMAN-3] contentType mapping: ips.jwe and api.jwe only, any other attachment ignored', async () => {
-      const link = await makeLink(h.core, h.ring, { files: { 'ips.jwe': JWE, 'api.jwe': JWE, 'notes.txt': Buffer.from('x') } });
-      const m = (await postJson(manifestUrl(h, link), { recipient: 'r' })).json as { files: Array<{ contentType: string, location: string }> };
-      assert.deepEqual(m.files.map((f) => f.contentType), ['application/fhir+json', 'application/smart-api-access']);
-      assert.match(m.files[1]!.location, /\/f\/api\.jwe\?/);
-      assert.equal((await getRaw(signedLocation(h, link, 'notes.txt'))).status, 404);
+    it('[SMAN-3] contentType mapping: ips.jwe, and api.jwe only with SHL_API_ACCESS; any other attachment ignored', async () => {
+      const files = Object.fromEntries([['ips.jwe', JWE], ['api.jwe', JWE], ['notes.txt', Buffer.from('x')], ['constructor', JWE], ['__proto__', JWE]]) as Record<string, Buffer>;
+      const off = await makeLink(h.core, h.ring, { files });
+      const mOff = (await postJson(manifestUrl(h, off), { recipient: 'r' })).json as { files: Array<{ contentType: string }> };
+      assert.deepEqual(mOff.files.map((f) => f.contentType), ['application/fhir+json']);
+      for (const name of ['api.jwe', 'notes.txt', 'constructor', '__proto__', 'toString']) assert.equal((await getRaw(signedLocation(h, off, name))).status, 404, name);
+      const on = await harness({ apiAccess: true });
+      try {
+        const link = await makeLink(on.core, on.ring, { files });
+        const m = (await postJson(manifestUrl(on, link), { recipient: 'r' })).json as { files: Array<{ contentType: string, location: string }> };
+        assert.deepEqual(m.files.map((f) => f.contentType), ['application/fhir+json', 'application/smart-api-access']);
+        assert.match(m.files[1]!.location, /\/f\/api\.jwe\?/);
+        assert.equal((await getRaw(m.files[1]!.location)).status, 200);
+        assert.equal((await getRaw(signedLocation(on, link, 'constructor'))).status, 404);
+      } finally { await on.stop(); }
     });
 
     it('[SMAN-4] embedded only when the JWE fits embeddedLengthMax', async () => {
@@ -134,7 +155,17 @@ describe('[SHL] hds-shl routes', function () {
 
     it('[SMAN-6] recipient missing or empty: 400', async () => {
       const link = await makeLink(h.core, h.ring);
-      for (const body of [{}, { recipient: '' }, { recipient: 3 }, 'not json']) assert.equal((await postJson(manifestUrl(h, link), body)).status, 400);
+      for (const body of [{}, { recipient: '' }, { recipient: 3 }, { recipient: '\u0000​ ‮' }, 'not json']) {
+        const r = await postJson(manifestUrl(h, link), body);
+        assert.equal(r.status, 400, JSON.stringify(body));
+        assert.deepEqual(r.json, { error: 'recipient-required' });
+      }
+    });
+
+    it('[SMAN-10] a body above 16 KB: 413 at once', async () => {
+      const link = await makeLink(h.core, h.ring);
+      const r = await postJson(manifestUrl(h, link), { recipient: 'x'.repeat(20_000) });
+      assert.equal(r.status, 413);
     });
 
     it('[SMAN-7] every refusal is the same 404 body, byte for byte, never cached', async () => {
@@ -162,6 +193,12 @@ describe('[SHL] hds-shl routes', function () {
       cases.push(['access expired at the core', manifestUrl(h, accessExpired)]);
       const locked = await makeLink(h.core, h.ring, { passcode: 'secret-pass', left: 0 });
       cases.push(['locked', manifestUrl(h, locked)]);
+      const noAccessId = await makeLink(h.core, h.ring, { recordAccessId: null });
+      cases.push(['record without accessId', manifestUrl(h, noAccessId)]);
+      const otherAccessId = await makeLink(h.core, h.ring, { recordAccessId: cuid() });
+      cases.push(['record naming another access', manifestUrl(h, otherAccessId)]);
+      const noStreams = await makeLink(h.core, h.ring, { noStreamIds: true });
+      cases.push(['record without streamIds', manifestUrl(h, noStreams)]);
       const missing = await makeLink(h.core, h.ring);
       h.core.accounts.get('alice')!.events.delete(missing.eventId);
       cases.push(['record deleted', manifestUrl(h, missing)]);
@@ -246,6 +283,19 @@ describe('[SHL] hds-shl routes', function () {
       const r = await postJson(manifestUrl(h, link), { recipient: 'r', passcode: 'nope-nope' });
       assert.equal(r.status, 503);
     });
+
+    it('[SPAS-5] the right passcode: the opening is written on every open, before the 200; a failed write is a 503', async () => {
+      const link = await makeLink(h.core, h.ring, { passcode: 'open sesame' });
+      assert.equal((await postJson(manifestUrl(h, link), { recipient: 'first', passcode: 'open sesame' })).status, 200);
+      assert.equal((await postJson(manifestUrl(h, link), { recipient: 'second', passcode: 'open sesame' })).status, 200);
+      const opened = stored(h, link).opened as { count: number, lastRecipient: string };
+      assert.equal(opened.count, 2, 'no once-a-minute throttle for a passcode link');
+      assert.equal(opened.lastRecipient, 'second');
+      h.core.failPut = true;
+      const r = await postJson(manifestUrl(h, link), { recipient: 'third', passcode: 'open sesame' });
+      assert.equal(r.status, 503);
+      assert.equal((r.json as { files?: unknown }).files, undefined);
+    });
   });
 
   describe('[SLOC] location', () => {
@@ -299,6 +349,28 @@ describe('[SHL] hds-shl routes', function () {
       assert.equal((await postJson(manifestUrl(h, link), { recipient: 'r' })).status, 200);
       assert.equal((await postJson(manifestUrl(h, link), { recipient: 'r' })).status, 429);
       assert.equal(h.app.state.linkLimiter.size(), 1);
+    });
+
+    it('[SRAT-6] the file route counts a link only once its record passed every check', async () => {
+      await h.stop();
+      h = await harness({ limits: { linkPerWindow: 1 } });
+      const link = await makeLink(h.core, h.ring);
+      h.core.accounts.get('alice')!.events.delete(link.eventId);
+      for (let i = 0; i < 3; i++) assert.equal((await getRaw(signedLocation(h, link))).status, 404);
+      assert.equal(h.app.state.linkLimiter.size(), 0);
+    });
+
+    it('[SRAT-7] IPv6 clients are keyed by their /64', () => {
+      assert.equal(ipKey('2001:db8:1:2:3:4:5:6'), '2001:db8:1:2::/64');
+      assert.equal(ipKey('2001:0db8:0001:0002::9'), '2001:db8:1:2::/64');
+      assert.equal(ipKey('2001:db8:1:2::9%eth0'), '2001:db8:1:2::/64');
+      assert.notEqual(ipKey('2001:db8:1:3::1'), ipKey('2001:db8:1:2::1'));
+      assert.equal(ipKey('::1'), '0:0:0:0::/64');
+      assert.equal(ipKey('::ffff:203.0.113.5'), '203.0.113.5');
+      assert.equal(ipKey('64:ff9b::203.0.113.5'), '64:ff9b:0:0::/64');
+      assert.equal(ipKey('203.0.113.5'), '203.0.113.5');
+      assert.equal(ipKey('not:an:ip:zz'), 'not:an:ip:zz');
+      assert.equal(ipKey('1::2::3'), '1::2::3');
     });
 
     it('[SRAT-3] X-Forwarded-For is read only with TRUST_ADAPTER_HEADERS', async () => {
@@ -372,6 +444,11 @@ describe('[SHL] hds-shl routes', function () {
         assert.deepEqual(JSON.parse(fail.bytes.toString()), { canary: 'fail' });
         assert.ok(c.logs.some((l) => l.startsWith('SHL_CANARY_FAILED')));
       } finally { await c.stop(); }
+      const cached = await harness({ checkTtlMs: 60_000, canaryLink: async () => `smoke/${'C'.repeat(43)}` });
+      try {
+        for (let i = 0; i < 3; i++) assert.equal((await getRaw(`${cached.url}/health/canary`)).status, 503);
+        assert.equal(cached.logs.filter((l) => l.startsWith('SHL_CANARY_FAILED')).length, 1, 'logged once per cache period');
+      } finally { await cached.stop(); }
       const p = await harness({ canaryLink: async (core, ring) => { const l = await makeLink(core, ring, { username: 'smoke', passcode: 'abcdefgh' }); return `${l.username}/${l.id}`; } });
       try {
         assert.equal((await getRaw(`${p.url}/health/canary`)).status, 503);

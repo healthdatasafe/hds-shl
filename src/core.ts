@@ -85,24 +85,37 @@ export function apiFor (template: string, username: string): string {
   return template.replace('{username}', username);
 }
 
-export function createCoreClient (opts: { timeoutMs?: number } = {}): CoreClient {
-  const timeoutMs = opts.timeoutMs ?? 5000;
+/**
+ * A fetch failure on an account address whose host does not exist (`ENOTFOUND`: a per-user host of no account) is a
+ * refusal, so it answers as every other refused link does. A temporary DNS failure (`EAI_AGAIN`), a timeout or a
+ * connection error stays `unreachable`, and so does every failure of a platform call (`/service/info`).
+ */
+export function fetchFailureKind (err: unknown, accountScoped: boolean): 'refused' | 'unreachable' {
+  const code = (err as { cause?: { code?: unknown } } | null)?.cause?.code;
+  return accountScoped && code === 'ENOTFOUND' ? 'refused' : 'unreachable';
+}
 
-  async function call (url: string, init: { method?: string, token?: string, body?: unknown }, maxBytes: number, tooLarge: 'refused' | 'unreachable'): Promise<CoreResult<Buffer>> {
+export function createCoreClient (opts: { timeoutMs?: number, fetchImpl?: typeof fetch } = {}): CoreClient {
+  const timeoutMs = opts.timeoutMs ?? 5000;
+  const fetchImpl = opts.fetchImpl ?? fetch;
+
+  type Init = { method?: string, token?: string, body?: unknown, account: boolean };
+
+  async function call (url: string, init: Init, maxBytes: number, tooLarge: 'refused' | 'unreachable'): Promise<CoreResult<Buffer>> {
     const headers: Record<string, string> = { accept: 'application/json' };
     if (init.token != null) headers.authorization = init.token;
     if (init.body !== undefined) headers['content-type'] = 'application/json';
     let res: Response;
     try {
-      res = await fetch(url, {
+      res = await fetchImpl(url, {
         method: init.method ?? 'GET',
         headers,
         redirect: 'manual',
         signal: AbortSignal.timeout(timeoutMs),
         ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {})
       });
-    } catch {
-      return { kind: 'unreachable' };
+    } catch (err) {
+      return { kind: fetchFailureKind(err, init.account) };
     }
     const kind = classify(res.status);
     if (kind !== 'ok') {
@@ -117,7 +130,7 @@ export function createCoreClient (opts: { timeoutMs?: number } = {}): CoreClient
   }
 
   // A JSON answer above 1 MB is not a core answering normally: `unreachable`. A file above its cap: `refused`.
-  async function json<T> (url: string, init: { method?: string, token?: string, body?: unknown }): Promise<CoreResult<T>> {
+  async function json<T> (url: string, init: Init): Promise<CoreResult<T>> {
     const r = await call(url, init, MAX_JSON_BYTES, 'unreachable');
     if (r.kind !== 'ok') return r;
     try {
@@ -135,22 +148,22 @@ export function createCoreClient (opts: { timeoutMs?: number } = {}): CoreClient
 
   return {
     accessInfo: async (api, token) => {
-      const r = await json<AccessInfo>(`${api}access-info`, { token });
+      const r = await json<AccessInfo>(`${api}access-info`, { token, account: true });
       if (r.kind !== 'ok') return r;
       return r.value != null && typeof r.value === 'object' ? r : { kind: 'refused' };
     },
     getEvent: async (api, token, eventId) => {
       if (!EVENT_ID_RE.test(eventId)) return { kind: 'refused' };
-      return eventOf(await json<{ event?: PryvEvent }>(`${api}events/${eventId}`, { token }), eventId);
+      return eventOf(await json<{ event?: PryvEvent }>(`${api}events/${eventId}`, { token, account: true }), eventId);
     },
     updateContent: async (api, token, eventId, content) => {
       if (!EVENT_ID_RE.test(eventId)) return { kind: 'refused' };
-      return eventOf(await json<{ event?: PryvEvent }>(`${api}events/${eventId}`, { method: 'PUT', token, body: { content } }), eventId);
+      return eventOf(await json<{ event?: PryvEvent }>(`${api}events/${eventId}`, { method: 'PUT', token, body: { content }, account: true }), eventId);
     },
     getAttachment: async (api, token, eventId, fileId, maxBytes) => {
       if (!EVENT_ID_RE.test(eventId) || !FILE_ID_RE.test(fileId)) return { kind: 'refused' };
-      return await call(`${api}events/${eventId}/${fileId}`, { token }, maxBytes, 'refused');
+      return await call(`${api}events/${eventId}/${fileId}`, { token, account: true }, maxBytes, 'refused');
     },
-    serviceInfo: async (coreUrl) => await json<unknown>(`${coreUrl.replace(/\/+$/, '')}/service/info`, {})
+    serviceInfo: async (coreUrl) => await json<unknown>(`${coreUrl.replace(/\/+$/, '')}/service/info`, { account: false })
   };
 }
