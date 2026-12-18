@@ -1,0 +1,23 @@
+# GHCR retention: keeps the 10 newest package versions. Safe only because build-image.yml publishes one manifest per
+# release (provenance: false).
+
+name: Prune images
+
+on:
+  schedule:
+    - cron: '17 3 1 * *'   # monthly, 03:17 UTC on the 1st
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  prune:
+    runs-on: ubuntu-22.04
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/delete-package-versions@v5
+        with:
+          package-name: hds-shl
+          package-type: container
+          min-versions-to-keep: 10

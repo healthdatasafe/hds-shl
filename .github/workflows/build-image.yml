@@ -1,0 +1,227 @@
+# Image build for hds-shl. Tags only: a tag is the signal that we intend to deploy. The image is checked (Node
+# version, uid, module loading) and the very image checked is the one pushed. No build secret: every dependency is
+# public.
+
+name: Build image
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+# Least privilege: every job reads only; the one job that publishes gets its write scopes below.
+permissions:
+  contents: read
+
+env:
+  IMAGE_NAME: ghcr.io/healthdatasafe/hds-shl
+  RUN_TESTS: 'true'
+  SMOKE_CMD: 'node --input-type=module -e "await import(''./src/server.ts''); await import(''hds-observability-js''); console.log(''modules ok'')"'
+  INSTALL_CMD: 'npm ci'
+  NODE_VERSION: '24.24.0'
+
+jobs:
+  gates:
+    name: Gates
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Assert tag matches package.json version
+        if: github.event_name == 'push'
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          PKG="v$(node -p "require('./package.json').version")"
+          if [ "$TAG" != "$PKG" ]; then
+            echo "::error::tag $TAG does not match package.json version $PKG"
+            exit 1
+          fi
+          echo "tag $TAG matches package.json"
+
+      - name: Assert the tag commit is on main
+        if: github.event_name == 'push'
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::tag commit $GITHUB_SHA is not an ancestor of origin/main"
+            exit 1
+          fi
+          echo "tag commit is on main"
+
+      # No dependency cache: this workflow publishes, and a cache restored here could be poisoned by any branch.
+      - name: Install Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+
+      - name: Read GitHub dependencies over HTTPS
+        run: |
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          git config --global --add url."https://github.com/".insteadOf "git@github.com:"
+
+      - name: Install dependencies
+        run: ${{ env.INSTALL_CMD }}
+
+      - name: Lint
+        run: npm run lint --if-present
+
+      - name: Typecheck
+        run: npm run typecheck --if-present
+
+      - name: Test
+        if: env.RUN_TESTS == 'true'
+        run: npm test
+
+  image:
+    name: Build and push image
+    runs-on: ubuntu-22.04
+    needs: gates
+    permissions:
+      contents: write   # create the Release that records the image digest
+      packages: write   # push to the repo-linked GHCR package
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Resolve version
+        id: v
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            echo "version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=$(jq -r .version package.json)-dryrun" >> "$GITHUB_OUTPUT"
+          fi
+          echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Only a definite "manifest unknown" means free (GHCR also answers it for a package that does not exist yet);
+      # a denied or unreachable registry stops the run.
+      - name: Refuse to overwrite an existing version
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          if OUT=$(docker manifest inspect "${IMAGE_NAME}:${VERSION}" 2>&1 > /dev/null); then
+            echo "::error::${IMAGE_NAME}:${VERSION} already exists; bump the version instead"
+            exit 1
+          fi
+          if [[ "$OUT" != *"manifest unknown"* ]]; then
+            echo "::error::could not tell whether ${IMAGE_NAME}:${VERSION} exists: $OUT"
+            exit 1
+          fi
+          echo "version is free"
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build candidate
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          push: false
+          # One plain manifest per release, no untagged attestation children (see prune-images.yml).
+          provenance: false
+          sbom: false
+          tags: candidate:local
+          build-args: |
+            SOURCE_COMMIT=${{ github.sha }}
+            IMAGE_VERSION=${{ steps.v.outputs.version }}
+            BUILD_DATE=${{ steps.v.outputs.date }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.v.outputs.version }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+
+      - name: Record the candidate's image id
+        id: candidate
+        run: echo "id=$(docker image inspect --format '{{.Id}}' candidate:local)" >> "$GITHUB_OUTPUT"
+
+      - name: Smoke-test the candidate
+        run: |
+          set -e
+          ACTUAL_NODE=$(docker run --rm candidate:local node --version)
+          if [ "$ACTUAL_NODE" != "v${NODE_VERSION}" ]; then
+            echo "::error::image Node $ACTUAL_NODE != pinned v${NODE_VERSION}"
+            exit 1
+          fi
+          UID_IN=$(docker run --rm candidate:local id -u)
+          if [ "$UID_IN" != "32767" ]; then
+            echo "::error::image runs as uid $UID_IN, expected 32767"
+            exit 1
+          fi
+          docker run --rm candidate:local node -e "require('./package.json'); console.log('module resolution ok')"
+          if [ -n "$SMOKE_CMD" ]; then
+            docker run --rm candidate:local sh -c "$SMOKE_CMD"
+            echo "per-app smoke ok"
+          fi
+          echo "smoke ok: node $ACTUAL_NODE, uid $UID_IN"
+
+      # The image the checks ran on is the image published: no second build.
+      - name: Push the candidate
+        if: github.event_name == 'push'
+        id: push
+        env:
+          CANDIDATE_ID: ${{ steps.candidate.outputs.id }}
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "$(docker image inspect --format '{{.Id}}' candidate:local)" != "$CANDIDATE_ID" ]; then
+            echo "::error::candidate:local is no longer the image that was built ($CANDIDATE_ID)"
+            exit 1
+          fi
+          # The version tag comes last, once the registry is known to serve the candidate.
+          docker tag "$CANDIDATE_ID" "${IMAGE_NAME}:sha-${GITHUB_SHA}"
+          docker push "${IMAGE_NAME}:sha-${GITHUB_SHA}"
+          DIGEST=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$CANDIDATE_ID" | sed -n "s|^${IMAGE_NAME}@||p")
+          if ! [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::expected one digest for ${IMAGE_NAME}, got: ${DIGEST:-none}"
+            exit 1
+          fi
+          MANIFEST=$(docker buildx imagetools inspect --raw "${IMAGE_NAME}@${DIGEST}")
+          CONFIG=$(jq -r '.config.digest // empty' <<< "$MANIFEST")
+          if [ -z "$CONFIG" ] || { [ "$CONFIG" != "$CANDIDATE_ID" ] && [ "$DIGEST" != "$CANDIDATE_ID" ]; }; then
+            echo "::error::the registry does not serve the candidate: digest $DIGEST, config ${CONFIG:-none}, candidate $CANDIDATE_ID"
+            exit 1
+          fi
+          if ! jq -e '.layers | length > 0 and all(.[]; .mediaType | test("gzip$|zstd$"))' <<< "$MANIFEST" > /dev/null; then
+            echo "::error::the layers were pushed uncompressed"
+            exit 1
+          fi
+          docker tag "$CANDIDATE_ID" "${IMAGE_NAME}:${VERSION}"
+          docker push "${IMAGE_NAME}:${VERSION}"
+          SERVED=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${IMAGE_NAME}:${VERSION}")
+          if [ "$SERVED" != "$DIGEST" ]; then
+            echo "::error::${IMAGE_NAME}:${VERSION} is $SERVED, expected $DIGEST"
+            exit 1
+          fi
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "pushed the candidate: digest $DIGEST, config $CONFIG"
+
+      - name: Create Release recording the digest
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          {
+            echo "Image: \`${IMAGE_NAME}@${DIGEST}\`"
+            echo "Tag: \`${IMAGE_NAME}:${VERSION}\`"
+            echo "Commit: \`${GITHUB_SHA}\`"
+            echo "Node: \`${NODE_VERSION}\`"
+          } > release-notes.md
+          gh release create "$TAG" --title "$TAG" --notes-file release-notes.md

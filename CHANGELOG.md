@@ -1,0 +1,25 @@
+# Changelog
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-18
+
+First release: a SMART Health Links sidecar for a Pryv core.
+
+### Added
+
+- `POST /links`: a new link id and its Pryv token, for the account's own personal token.
+- `POST /links/passcode`: a passcode verifier (server salt, PBKDF2-SHA256 100,000, HMAC pepper); a body carrying a
+  salt or anything but `username` and `passcode` is refused.
+- `POST /<username>/<id>`: the SHL manifest (`status: "finalized"`, `files` with `location` and, within
+  `embeddedLengthMax`, `embedded`); passcode with a lifetime budget kept in the link record, checked under a per-link
+  lock; the link's opening (count, time, recipient) recorded at most once a minute.
+- `GET /<username>/<id>/f/<name>`: a link file by a signed location valid 600 s, re-checking the link.
+- One 404 body for every refused link; `Cache-Control: no-store` on every answer.
+- Rate limits per client address, per resolved link and per account, in bounded tables.
+- `GET /health`, `GET /health/canary` (a configured canary link resolved end to end), `GET /status`,
+  `GET /manifest.json` (adapter type `shl`).
+- Single instance per lock directory.
+- `POST /links/api-token`: off by default (404); with `SHL_API_ACCESS=true` a stub answering 409 until the core
+  supports the exchange.
+- Aggregate telemetry through `hds-observability-js` (route patterns and error codes only).

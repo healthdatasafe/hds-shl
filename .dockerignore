@@ -1,0 +1,30 @@
+# Keep the build context small and never sweep a gitignored credential file into an image.
+
+# --- credentials and local config: never in an image ---
+**/localConfig*
+**/*.key
+**/*.pem
+**/secrets/
+**/.env
+**/.env.*
+
+# --- build output / installed deps (the image installs its own) ---
+**/node_modules
+dist
+coverage
+
+# --- runtime state ---
+**/*.log
+**/*.lock
+
+# --- repo furniture with no runtime role ---
+.git
+.github
+.gitignore
+tests
+docs
+scripts
+*.md
+!README.md
+eslint.config.*
+tsconfig*.json

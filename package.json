@@ -1,0 +1,43 @@
+{
+  "name": "hds-shl",
+  "version": "0.1.0",
+  "description": "SMART Health Links sidecar for a Pryv core: serves the manifest and the encrypted files of links a patient made in Health Data Safe, without ever holding the decryption key.",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "main": "src/index.ts",
+  "scripts": {
+    "start": "node src/server.ts",
+    "start:prod": "NODE_ENV=production node src/server.ts",
+    "test": "NODE_ENV=test node node_modules/mocha/bin/mocha.js 'tests/**/*.test.ts'",
+    "lint": "eslint .",
+    "lint:fix": "eslint . --fix",
+    "lint:change": "eslint $(git diff --name-only HEAD | grep -E '\\.(ts|tsx)$' | xargs)",
+    "typecheck": "tsc --noEmit"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/healthdatasafe/hds-shl.git"
+  },
+  "author": "Health Data Safe (https://www.healthdatasafe.org)",
+  "license": "BSD-3-Clause",
+  "dependencies": {
+    "hds-observability-js": "git+https://github.com/healthdatasafe/hds-observability-js.git"
+  },
+  "devDependencies": {
+    "@types/mocha": "^10.0.10",
+    "@types/node": "^24.0.0",
+    "eslint": "^10.16.0",
+    "mocha": "^12.0.3",
+    "neostandard": "^0.14.1",
+    "typescript": "^5.9.3"
+  },
+  "overrides": {
+    "glob@<14.0.6": "^14.0.7",
+    "minimatch@>=7.0.0 <11.0.10": "^11.0.10"
+  },
+  "allowScripts": {
+    "github:healthdatasafe/hds-observability-js": true
+  }
+}
