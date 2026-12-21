@@ -23,8 +23,8 @@ root.
 
 | Route | Caller | Answers |
 |---|---|---|
-| `POST /links` `{username}` | patient's app, `authorization: <personal token>` | `{id, token}`: a new link id (32 random bytes, base64url) and the token `T` to give the link access; 400, 401, 429 |
-| `POST /links/passcode` `{username, passcode}` | patient's app, personal token | `{kid, salt, iter, verifier}` to store in the record; any other body member (a salt, say) is refused; 400, 401, 429 |
+| `POST /links` `{username}` | patient's app, `authorization: <personal token>`, or a link-making app's access (see below) | `{id, token}`: a new link id (32 random bytes, base64url) and the token `T` to give the link access; 400, 401, 429 |
+| `POST /links/passcode` `{username, passcode}` | the same callers | `{kid, salt, iter, verifier}` to store in the record; any other body member (a salt, say) is refused; 400, 401, 429 |
 | `POST /links/api-token` | | 404 unless `SHL_API_ACCESS=true`; then 409 `core-lacks-grant` (placeholder for a later release) |
 | `POST /<username>/<id>` `{recipient, passcode?, embeddedLengthMax?}` | SHL viewer | the manifest `{status: "finalized", files: [{contentType, location, embedded?}]}`; 400, 401 `{remainingAttempts}`, 404, 429 |
 | `GET /<username>/<id>/f/<name>?k=&x=&s=` | SHL viewer | the JWE, `application/jose`; 404 |
@@ -32,6 +32,10 @@ root.
 | `GET /health/canary` | monitoring | 200 `{"canary":"ok"}` when the canary link resolves end to end, 503 `{"canary":"fail"}` otherwise, 404 when no canary is set |
 | `GET /manifest.json` | clients | adapter manifest, `type: "shl"` |
 | `GET /status` | deploy check | `{status, name, version}` |
+
+A **link-making app** is an `app` access of the account created under an app id listed in `SHL_LINK_APPS` (default
+`fhir-share`) whose permissions are exactly `contribute` on `health-links` (the core's own `:_…` entries aside). It is
+read on every call: an app access given any other permission later is refused (401).
 
 Files served: the record's attachment `ips.jwe` as `application/fhir+json` and, only with `SHL_API_ACCESS=true`,
 `api.jwe` as `application/smart-api-access`; nothing else, never above 2 MB, and only bytes that are a compact JWE.
@@ -50,6 +54,7 @@ Files served: the record's attachment `ips.jwe` as `application/fhir+json` and, 
 | `TRUST_ADAPTER_HEADERS` | no | `true` behind a core that sets `X-Forwarded-For` on adapter routes: the rate limits then key on that client address; otherwise on the TCP peer |
 | `SHL_LOCK_DIR` | no | Directory of the single-instance lock file, default `/var/lib/hds-shl` |
 | `SHL_CANARY_LINK` | no | `<username>/<id>` of a passcode-less link on a test account, resolved by `GET /health/canary` |
+| `SHL_LINK_APPS` | no | App ids whose app access may call `/links*`, comma separated; default `fhir-share` |
 | `SHL_API_ACCESS` | no | `true` turns `POST /links/api-token` on (a stub in 0.1.0) and serves `api.jwe` |
 | `HDS_ENV` | no | `dev`, `prod`: names the telemetry service `hds-<env>-shl` unless `HDS_OTEL_SERVICE_NAME` is set |
 | `HDS_OTEL_ENDPOINT`, `HDS_OTEL_SERVICE_NAME` | no | Aggregate OTLP metrics through `hds-observability-js`; off when unset |

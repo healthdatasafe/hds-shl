@@ -39,6 +39,30 @@ describe('[SHL] hds-shl routes', function () {
       assert.equal((await postJson(`${h.url}${BASE}/links`, { username: 'Not A User' }, { authorization: 'x' })).status, 400);
     });
 
+    it('[SLNK-5] a link-making app access (SHL_LINK_APPS, exactly contribute on health-links) mints links and passcodes', async () => {
+      const a = h.core.account('alice');
+      const app = (token: string, name: string, permissions: Array<{ streamId: string, level: string }>) => { a.accesses.push({ id: `app-${token}`, type: 'app', token, name, permissions }); return token; };
+      const good = app('app-good', 'fhir-share', [{ streamId: 'health-links', level: 'contribute' }]);
+      const r = await postJson(`${h.url}${BASE}/links`, { username: 'alice' }, { authorization: good });
+      assert.equal(r.status, 200);
+      assert.match((r.json as { id: string }).id, /^[A-Za-z0-9_-]{43}$/);
+      assert.equal((await postJson(`${h.url}${BASE}/links/passcode`, { username: 'alice', passcode: '123456' }, { authorization: good })).status, 200);
+      // another app id, more power, another stream, a wider level, or the same app on another account: 401
+      const refused = [
+        app('app-name', 'other-app', [{ streamId: 'health-links', level: 'contribute' }]),
+        app('app-more', 'fhir-share', [{ streamId: 'health-links', level: 'contribute' }, { streamId: 'diary', level: 'read' }]),
+        app('app-stream', 'fhir-share', [{ streamId: 'diary', level: 'contribute' }]),
+        app('app-manage', 'fhir-share', [{ streamId: 'health-links', level: 'manage' }]),
+        app('app-star', 'fhir-share', [{ streamId: '*', level: 'contribute' }])
+      ];
+      for (const authorization of refused) assert.equal((await postJson(`${h.url}${BASE}/links`, { username: 'alice' }, { authorization })).status, 401, authorization);
+      h.core.account('bobby');
+      assert.equal((await postJson(`${h.url}${BASE}/links`, { username: 'bobby' }, { authorization: good })).status, 401);
+      // a shared access with the right permission is not an app
+      a.accesses.push({ id: 'sh', type: 'shared', token: 'shared-tok', name: 'fhir-share', permissions: [{ streamId: 'health-links', level: 'contribute' }] });
+      assert.equal((await postJson(`${h.url}${BASE}/links`, { username: 'alice' }, { authorization: 'shared-tok' })).status, 401);
+    });
+
     it('[SLNK-3] /links/passcode refuses a client salt, iter, verifier or kid, and a passcode under 6 characters', async () => {
       const authorization = h.core.account('alice').personal;
       for (const extra of [{ salt: 'AAAAAAAAAAAAAAAAAAAAAA' }, { iter: 1 }, { verifier: 'x' }, { kid: 'k1' }]) {

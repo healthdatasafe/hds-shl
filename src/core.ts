@@ -18,6 +18,9 @@ export type CoreResult<T> = { kind: 'ok', value: T } | { kind: 'refused' } | { k
 export interface AccessInfo {
   id?: string;
   type?: string;
+  /** An app access's app id (the name it was created under) */
+  name?: string;
+  permissions?: Array<{ streamId?: string, level?: string }>;
   expires?: number | null;
   clientData?: Record<string, unknown> | null;
   user?: { username?: string };

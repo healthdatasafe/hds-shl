@@ -1,7 +1,8 @@
 /**
  * The hds-shl request handler. Paths are relative to the base path (`/adapter/shl`).
  *
- * - `POST /links {username}`: the patient's personal token mints a new link id and its Pryv token `T`.
+ * - `POST /links {username}`: the patient's personal token, or a link-making app's access (`SHL_LINK_APPS`, exactly
+ *   `contribute` on `health-links`), mints a new link id and its Pryv token `T`.
  * - `POST /links/passcode {username, passcode}`: a passcode verifier with a server salt and the pepper.
  * - `POST /links/api-token`: 404 unless `SHL_API_ACCESS=true`; then a 0.2.0 stub answering 409.
  * - `POST /<username>/<id> {recipient, passcode?, embeddedLengthMax?}`: the SHL manifest.
@@ -45,6 +46,8 @@ export const OPENED_MIN_INTERVAL_S = 60;
 export const RECIPIENT_MAX_CHARS = 80;
 export const RECORD_TYPE = 'health-link/shl-v1';
 export const RECORD_STREAM = 'health-links';
+/** The app whose app access may make links when `SHL_LINK_APPS` is not set (plan 133 Part D v2) */
+export const DEFAULT_LINK_APPS = ['fhir-share'];
 /** Attachment name to SHL `contentType`: only these two files are ever served, with these exact values. */
 export const SERVED_FILES: Record<string, string> = {
   'ips.jwe': 'application/fhir+json',
@@ -97,6 +100,8 @@ export interface ShlConfig {
   keys: KeyRing | null;
   core: CoreClient;
   apiAccess?: boolean;
+  /** App ids whose app access may make links (`SHL_LINK_APPS`, comma separated; default `fhir-share`). */
+  linkApps?: string[];
   /** `<username>/<id>` of the canary link, or null. */
   canaryLink?: string | null;
   now?: () => number;
@@ -182,6 +187,12 @@ export function createShl (config: ShlConfig): ShlApp {
   const publicBase = config.publicBase.replace(/\/+$/, '');
   const keys = config.keys;
   const checkTtlMs = config.checkTtlMs ?? 30_000;
+  const linkApps = new Set(config.linkApps ?? DEFAULT_LINK_APPS);
+  /** Exactly `contribute` on the records' root, besides the core's own entries (`:_system:…`, `:_audit:…`) */
+  const onlyContributeOnLinks = (permissions: AccessInfo['permissions']): boolean => {
+    const own = (Array.isArray(permissions) ? permissions : []).filter((p) => !(typeof p?.streamId === 'string' && p.streamId.startsWith(':_')));
+    return own.length === 1 && own[0]?.streamId === RECORD_STREAM && own[0]?.level === 'contribute';
+  };
 
   const signal = (code: ErrorCode, route: Route): void => { log(`${code} on ${route}`); };
 
@@ -368,14 +379,23 @@ export function createShl (config: ShlConfig): ShlApp {
     return { status: 200, headers: { 'content-type': 'application/jose' }, raw: bytes.value, route, errors: [] };
   }
 
-  /** The personal token in `authorization` must be valid on `username`'s account. */
-  async function personal (req: ShlRequest, username: string): Promise<'ok' | 'unauthorized' | 'unreachable'> {
+  /**
+   * The token in `authorization` must be valid on `username`'s account and be either her personal token, or the access
+   * of a link-making app (plan 133 DESIGN-FHIR-SHARE.md § 5): type `app`, created under a name in `linkApps`, holding
+   * exactly `contribute` on `health-links` (the core's own `:_…` entries aside). Read on every call, so an app access
+   * widened later fails closed. The name is the app the person consented to, not a proof: an app holding only that
+   * permission can share nothing it could not already write.
+   */
+  async function maker (req: ShlRequest, username: string): Promise<'ok' | 'unauthorized' | 'unreachable'> {
     const token = req.authorization;
     if (token == null || token === '' || token.length > 512) return 'unauthorized';
     const r = await config.core.accessInfo(apiFor(config.apiTemplate, username), token);
     if (r.kind === 'unreachable') return 'unreachable';
     if (r.kind === 'refused') return 'unauthorized';
-    return r.value.type === 'personal' && r.value.user?.username === username ? 'ok' : 'unauthorized';
+    const a = r.value;
+    if (a.user?.username !== username) return 'unauthorized';
+    if (a.type === 'personal') return 'ok';
+    return a.type === 'app' && typeof a.name === 'string' && linkApps.has(a.name) && onlyContributeOnLinks(a.permissions) ? 'ok' : 'unauthorized';
   }
 
   async function linksRoute (req: ShlRequest, withPasscode: boolean): Promise<ShlResponse> {
@@ -395,7 +415,7 @@ export function createShl (config: ShlConfig): ShlApp {
       return respond(400, { error: 'unexpected-field' }, route, ['BAD_REQUEST']);
     }
     if (keys == null) return unavailable(route, 'SHL_KEYS_INVALID');
-    const auth = await personal(req, username);
+    const auth = await maker(req, username);
     if (auth === 'unreachable') { signal('SHL_CORE_UNREACHABLE', route); return unavailable(route, 'SHL_CORE_UNREACHABLE'); }
     if (auth === 'unauthorized') return respond(401, { error: 'unauthorized' }, route, ['UNAUTHORIZED']);
     const wait = (withPasscode ? passcodeLimiter : accountLimiter).take(username);
