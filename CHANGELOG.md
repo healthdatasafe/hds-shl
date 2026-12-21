@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-21
+
 ### Added
 
 - `POST /links` and `/links/passcode` also accept a **link-making app's access** (plan 133 Part D v2, the

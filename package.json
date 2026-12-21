@@ -1,6 +1,6 @@
 {
   "name": "hds-shl",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "SMART Health Links sidecar for a Pryv core: serves the manifest and the encrypted files of links a patient made in Health Data Safe, without ever holding the decryption key.",
   "type": "module",
   "engines": {
