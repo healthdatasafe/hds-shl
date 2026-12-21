@@ -26,6 +26,8 @@ interface FakeAccess {
   id: string;
   type: string;
   token: string;
+  name?: string;
+  permissions?: Array<{ streamId: string, level: string }>;
   expires?: number | null;
   clientData?: unknown;
 }
@@ -105,7 +107,7 @@ export class FakeCore {
     if (account == null) { this.send(res, 404, { error: { id: 'unknown-resource' } }); return; }
     const token = req.headers.authorization ?? '';
     const now = Date.now() / 1000;
-    let access: { id: string, type: string, expires?: number | null, clientData?: unknown } | null = null;
+    let access: { id: string, type: string, name?: string, permissions?: unknown, expires?: number | null, clientData?: unknown } | null = null;
     if (token === account.personal) access = { id: 'personal', type: 'personal' };
     else {
       const a = account.accesses.find((x) => x.token === token);
@@ -116,7 +118,7 @@ export class FakeCore {
     const path = rest.join('/');
     if (req.method === 'GET' && path === 'access-info') {
       this.accessInfoCalls++;
-      this.send(res, 200, { id: access.id, type: access.type, expires: access.expires ?? null, clientData: access.clientData ?? null, user: { username }, permissions: [] });
+      this.send(res, 200, { id: access.id, type: access.type, ...(access.name != null ? { name: access.name } : {}), expires: access.expires ?? null, clientData: access.clientData ?? null, user: { username }, permissions: [{ streamId: ':_system:account', level: 'none' }, ...((access.permissions as unknown[]) ?? [])] });
       return;
     }
     const [seg0, eventId, fileId, ...more] = rest;

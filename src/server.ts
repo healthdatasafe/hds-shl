@@ -120,6 +120,14 @@ export interface EnvConfig {
   keysError: string | null;
 }
 
+/** `SHL_LINK_APPS`: app ids, comma separated; unset: the default list; each an app id the core accepts */
+function linkApps (value: string | undefined): string[] | undefined {
+  if (value == null) return undefined;
+  const ids = value.split(',').map((s) => s.trim()).filter((s) => s !== '');
+  if (ids.some((id) => !/^[A-Za-z0-9._-]{1,64}$/.test(id))) throw new Error('SHL_LINK_APPS must be app ids, comma separated');
+  return ids;
+}
+
 /** Reads the environment; throws on a misconfiguration that must stop the start (not on `SHL_KEYS`). */
 export function configFromEnv (e: Record<string, string | undefined>): EnvConfig {
   const set = (k: string): string | undefined => (e[k] != null && e[k] !== '' ? e[k] : undefined);
@@ -152,7 +160,7 @@ export function configFromEnv (e: Record<string, string | undefined>): EnvConfig
   const port = Number(set('PORT') ?? 4451);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('PORT must be a TCP port');
   return {
-    shl: { publicBase: origin.replace(/\/+$/, '') + basePath, apiTemplate: template, coreUrl, keys, apiAccess: set('SHL_API_ACCESS') === 'true', canaryLink: canary },
+    shl: { publicBase: origin.replace(/\/+$/, '') + basePath, apiTemplate: template, coreUrl, keys, apiAccess: set('SHL_API_ACCESS') === 'true', canaryLink: canary, linkApps: linkApps(set('SHL_LINK_APPS')) },
     basePath,
     lockDir: set('SHL_LOCK_DIR') ?? '/var/lib/hds-shl',
     port,

@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- `POST /links` and `/links/passcode` also accept a **link-making app's access** (plan 133 Part D v2, the
+  `fhir-share` app): an `app` access of the account created under an app id in `SHL_LINK_APPS` (new, default
+  `fhir-share`) whose permissions are exactly `contribute` on `health-links` (the core's `:_…` entries aside), read on
+  every call so an access widened later is refused. The personal token works as before; manifests and files are
+  unchanged (a link made by the app reads the same).
+
 ## [0.1.1] - 2026-12-18
 
 ### Added
